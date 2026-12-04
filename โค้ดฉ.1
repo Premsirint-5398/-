@@ -1,0 +1,185 @@
+#include <Wire.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+#include "spo2_algorithm.h"
+
+// --- กำหนดขาอุปกรณ์ ESP32-C3 Super Mini ---
+#define I2C_SDA 6
+#define I2C_SCL 7
+#define SOS_PIN 3
+
+// --- ตั้งค่าบัฟเฟอร์สำหรับคำนวณ HR และ SpO2 ---
+#define BUFFER_SIZE 100
+
+MAX30105 particleSensor;
+
+uint32_t irBuffer[BUFFER_SIZE];
+uint32_t redBuffer[BUFFER_SIZE];
+
+int32_t spo2 = 0;
+int8_t validSPO2 = 0;
+int32_t heartRate = 0;
+int8_t validHeartRate = 0;
+int displayHR = 0;
+int displaySpO2 = 0;
+
+bool isSOS = false;
+bool sensorReady = false;
+bool bufferFilled = false;
+
+unsigned long lastSerialPrint = 0;
+unsigned long pressStart = 0;
+bool isPressing = false;
+bool sosToggledThisPress = false;
+
+void scanI2C() {
+  Serial.println("Scanning I2C bus...");
+  int deviceCount = 0;
+
+  for (uint8_t address = 1; address < 127; address++) {
+    Wire.beginTransmission(address);
+    uint8_t error = Wire.endTransmission();
+
+    if (error == 0) {
+      Serial.print("Found I2C device at 0x");
+      if (address < 16) Serial.print("0");
+      Serial.println(address, HEX);
+      deviceCount++;
+    }
+  }
+
+  if (deviceCount == 0) {
+    Serial.println("No I2C devices found! Check SDA/SCL/VIN/GND and pin contact.");
+  }
+}
+
+void resetMeasurement() {
+  displayHR = 0;
+  displaySpO2 = 0;
+  bufferFilled = false;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  pinMode(SOS_PIN, INPUT_PULLUP);
+
+  scanI2C();
+
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("MAX30102 failed");
+    sensorReady = false;
+  } else {
+    byte ledBrightness = 60;
+    byte sampleAverage = 4;
+    byte ledMode = 2;        // 1 = Red only, 2 = Red + IR
+    byte sampleRate = 100;   // 100 samples/sec
+    int pulseWidth = 411;
+    int adcRange = 4096;
+
+    particleSensor.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+    sensorReady = true;
+    Serial.println("MAX30102 initialized");
+  }
+
+  Serial.println("System Ready");
+}
+
+void loop() {
+  handleSOSButton();
+  updateVitals();
+
+  if (millis() - lastSerialPrint >= 2000) {
+    lastSerialPrint = millis();
+    printSerialData();
+  }
+}
+
+void handleSOSButton() {
+  int buttonState = digitalRead(SOS_PIN);
+
+  if (buttonState == LOW) {
+    if (!isPressing) {
+      isPressing = true;
+      pressStart = millis();
+      sosToggledThisPress = false;
+    } else if (!sosToggledThisPress && (millis() - pressStart >= 2000)) {
+      isSOS = !isSOS;
+      sosToggledThisPress = true;
+      Serial.println(isSOS ? "SOS ACTIVATED" : "SOS CANCELLED");
+    }
+  } else {
+    isPressing = false;
+    sosToggledThisPress = false;
+  }
+}
+
+void updateVitals() {
+  if (!sensorReady) {
+    displayHR = 0;
+    displaySpO2 = 0;
+    return;
+  }
+
+  long currentIR = particleSensor.getIR();
+  if (currentIR < 50000) {
+    resetMeasurement();
+    return;
+  }
+
+  if (!bufferFilled) {
+    for (byte i = 0; i < BUFFER_SIZE; i++) {
+      while (!particleSensor.available()) {
+        particleSensor.check();
+        handleSOSButton();
+      }
+      redBuffer[i] = particleSensor.getRed();
+      irBuffer[i] = particleSensor.getIR();
+      particleSensor.nextSample();
+    }
+
+    maxim_heart_rate_and_oxygen_saturation(
+      irBuffer, BUFFER_SIZE, redBuffer,
+      &spo2, &validSPO2, &heartRate, &validHeartRate
+    );
+    bufferFilled = true;
+  } else {
+    for (byte i = 25; i < BUFFER_SIZE; i++) {
+      redBuffer[i - 25] = redBuffer[i];
+      irBuffer[i - 25] = irBuffer[i];
+    }
+
+    for (byte i = 75; i < BUFFER_SIZE; i++) {
+      while (!particleSensor.available()) {
+        particleSensor.check();
+        handleSOSButton();
+      }
+      redBuffer[i] = particleSensor.getRed();
+      irBuffer[i] = particleSensor.getIR();
+      particleSensor.nextSample();
+    }
+
+    maxim_heart_rate_and_oxygen_saturation(
+      irBuffer, BUFFER_SIZE, redBuffer,
+      &spo2, &validSPO2, &heartRate, &validHeartRate
+    );
+  }
+
+  if (validHeartRate && heartRate > 40 && heartRate < 200) {
+    displayHR = heartRate;
+  }
+  if (validSPO2 && spo2 >= 70 && spo2 <= 100) {
+    displaySpO2 = spo2;
+  }
+}
+
+void printSerialData() {
+  Serial.print("HR: ");
+  Serial.print(displayHR);
+  Serial.print(" | SpO2: ");
+  Serial.print(displaySpO2);
+  Serial.print(" | SOS: ");
+  Serial.println(isSOS ? "YES" : "NO");
+}
